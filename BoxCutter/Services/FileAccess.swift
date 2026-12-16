@@ -10,14 +10,19 @@ import Foundation
 /// "image not recognized".
 enum FileAccess {
 
-    /// Opens the file and reads a single byte so macOS attributes the access to BoxCutter
-    /// and shows the Files and Folders prompt if one is needed. Returns false when the
-    /// file cannot be read, which for these folders means access was refused.
+    /// Touches the item so macOS attributes access to BoxCutter and can ask for permission.
     nonisolated static func prime(_ url: URL) -> Bool {
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil
+        }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
-        // read returns nil only on failure; an empty result is a legitimate empty file.
-        return (try? handle.read(upToCount: 1)) != nil
+        do {
+            _ = try handle.read(upToCount: 1)
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func deniedMessage(for url: URL) -> String {

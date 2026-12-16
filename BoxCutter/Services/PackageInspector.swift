@@ -6,11 +6,16 @@ enum PackageInspector {
     enum InspectionError: LocalizedError {
         case fileNotFound(URL)
         case notAPackage(URL)
+        case invalidPackage(URL)
+        case detailsUnavailable
 
         var errorDescription: String? {
             switch self {
             case .fileNotFound(let url): return "File not found: \(url.path)"
             case .notAPackage(let url): return "Not a .pkg file: \(url.lastPathComponent)"
+            case .invalidPackage(let url):
+                return "macOS could not read \(url.lastPathComponent) as an installer package. Try downloading a fresh copy."
+            case .detailsUnavailable: return "Some package details could not be read."
             }
         }
     }
@@ -34,17 +39,15 @@ enum PackageInspector {
         )
 
         // Run pkginfo and signature check in TRUE parallel (detached from actor)
-        async let pkgInfo = Task.detached { try? Self.fetchPackageInfo(url: url) }.value
+        async let pkgInfo = Task.detached { try Self.fetchPackageInfo(url: url) }.value
         async let sigInfo = Task.detached { try? Self.fetchSignatureInfo(url: url) }.value
 
-        let (pkg, sig) = await (pkgInfo, sigInfo)
+        let (pkg, sig) = try await (pkgInfo, sigInfo)
 
-        if let pkg {
-            info.packageName = pkg.name
-            info.packageIdentifier = pkg.identifier
-            info.version = pkg.version
-            info.installLocation = pkg.location
-        }
+        info.packageName = pkg.name
+        info.packageIdentifier = pkg.identifier
+        info.version = pkg.version
+        info.installLocation = pkg.location
         if let sig {
             info.isSigned = sig.isSigned
             info.signingStatus = sig.status
@@ -72,6 +75,9 @@ enum PackageInspector {
             info.hasPostinstallScript = detail.hasPostinstall
             info.licenseText = detail.license
         }
+        if payloadFiles == nil || detail == nil {
+            info.detailWarning = InspectionError.detailsUnavailable.localizedDescription
+        }
         info.detailsLoaded = true
     }
 
@@ -85,8 +91,9 @@ enum PackageInspector {
     }
 
     nonisolated private static func fetchPackageInfo(url: URL) throws -> PkgMetadata {
-        let output = try runProcess("/usr/sbin/installer", arguments: ["-pkginfo", "-pkg", url.path])
-        return parsePkgInfo(output)
+        let result = try runProcess("/usr/sbin/installer", arguments: ["-pkginfo", "-pkg", url.path])
+        guard result.status == 0 else { throw InspectionError.invalidPackage(url) }
+        return parsePkgInfo(result.output)
     }
 
     private struct SignatureInfo {
@@ -96,13 +103,16 @@ enum PackageInspector {
     }
 
     nonisolated private static func fetchSignatureInfo(url: URL) throws -> SignatureInfo {
-        let output = try runProcess("/usr/sbin/pkgutil", arguments: ["--check-signature", url.path])
-        return parseSignatureInfo(output)
+        // pkgutil reports unsigned packages with a nonzero exit status. Read the
+        // status text independently of structural validation via installer -pkginfo.
+        let result = try runProcess("/usr/sbin/pkgutil", arguments: ["--check-signature", url.path])
+        return parseSignatureInfo(result.output)
     }
 
     nonisolated private static func fetchPayloadFiles(url: URL) throws -> [String] {
-        let output = try runProcess("/usr/sbin/pkgutil", arguments: ["--payload-files", url.path])
-        return output.components(separatedBy: "\n").filter { !$0.isEmpty }
+        let result = try runProcess("/usr/sbin/pkgutil", arguments: ["--payload-files", url.path])
+        guard result.status == 0 else { throw InspectionError.detailsUnavailable }
+        return result.output.components(separatedBy: "\n").filter { !$0.isEmpty }
     }
 
     private struct PackageDetail {
@@ -116,11 +126,18 @@ enum PackageInspector {
             .appendingPathComponent("BoxCutter-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        _ = try? runProcess("/usr/sbin/pkgutil", arguments: ["--expand", url.path, tmpDir.path])
-
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(atPath: tmpDir.path) else {
-            return PackageDetail(hasPreinstall: false, hasPostinstall: false, license: "")
+        let isBundle = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        let scanRoot: URL
+        if isBundle {
+            scanRoot = url.appendingPathComponent("Contents")
+        } else {
+            let result = try runProcess("/usr/sbin/pkgutil", arguments: ["--expand", url.path, tmpDir.path])
+            guard result.status == 0 else { throw InspectionError.detailsUnavailable }
+            scanRoot = tmpDir
+        }
+        guard let enumerator = fm.enumerator(atPath: scanRoot.path) else {
+            throw InspectionError.detailsUnavailable
         }
 
         var hasPreinstall = false
@@ -135,7 +152,7 @@ enum PackageInspector {
             // Look for license files
             if license.isEmpty {
                 if name.hasPrefix("license") || name.hasPrefix("licence") {
-                    let fullPath = tmpDir.appendingPathComponent(file)
+                    let fullPath = scanRoot.appendingPathComponent(file)
                     if name.hasSuffix(".rtf") {
                         // Convert RTF to plain text
                         if let rtfData = try? Data(contentsOf: fullPath),
@@ -159,7 +176,9 @@ enum PackageInspector {
 
     // MARK: - Process Runner
 
-    nonisolated private static func runProcess(_ path: String, arguments: [String]) throws -> String {
+    nonisolated private static func runProcess(
+        _ path: String, arguments: [String]
+    ) throws -> (output: String, status: Int32) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -172,7 +191,7 @@ enum PackageInspector {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
-        return String(data: data, encoding: .utf8) ?? ""
+        return (String(decoding: data, as: UTF8.self), process.terminationStatus)
     }
 
     // MARK: - Parsers

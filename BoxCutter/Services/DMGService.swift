@@ -23,7 +23,7 @@ enum DMGService {
 
     /// hdiutil reports these while a previous attachment of the same image is still
     /// being torn down. They clear on their own within about a second.
-    private static let transientAttachErrors = [
+    nonisolated private static let transientAttachErrors = [
         "resource busy",
         "resource temporarily unavailable"
     ]
@@ -137,9 +137,12 @@ enum DMGService {
 
     // MARK: - App Discovery
 
-    nonisolated static func findApps(at mountPoint: URL) throws -> [DMGAppEntry] {
+    nonisolated static func findApps(
+        at mountPoint: URL,
+        applicationsDirectory: URL = URL(fileURLWithPath: "/Applications")
+    ) throws -> [DMGAppEntry] {
         let apps = try scan(mountPoint, extension: "app")
-            .compactMap { appEntry(at: $0, mountPoint: mountPoint) }
+            .compactMap { appEntry(at: $0, mountPoint: mountPoint, applicationsDirectory: applicationsDirectory) }
         return apps.sorted { $0.appSize > $1.appSize }
     }
 
@@ -213,24 +216,32 @@ enum DMGService {
         )
     }
 
-    nonisolated private static func appEntry(at url: URL, mountPoint: URL) -> DMGAppEntry? {
-        let name = url.deletingPathExtension().lastPathComponent
-        let plistURL = url.appendingPathComponent("Contents/Info.plist")
-        var bundleID = ""
-        var version = ""
-        if let dict = NSDictionary(contentsOf: plistURL) {
-            bundleID = dict["CFBundleIdentifier"] as? String ?? ""
-            version = dict["CFBundleShortVersionString"] as? String
-                   ?? dict["CFBundleVersion"] as? String
-                   ?? ""
-        }
+    nonisolated private static func launchableBundle(at url: URL) -> Bundle? {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true, values.isSymbolicLink != true,
+              let bundle = Bundle(url: url),
+              let identifier = bundle.bundleIdentifier, !identifier.isEmpty,
+              let executable = bundle.executableURL?.resolvingSymlinksInPath(),
+              executable.path.hasPrefix(url.resolvingSymlinksInPath().path + "/"),
+              (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+        return bundle
+    }
 
+    nonisolated private static func appEntry(
+        at url: URL, mountPoint: URL, applicationsDirectory: URL
+    ) -> DMGAppEntry? {
+        guard let bundle = launchableBundle(at: url), let bundleID = bundle.bundleIdentifier else { return nil }
+        let name = url.deletingPathExtension().lastPathComponent
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                   ?? bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+                   ?? ""
         let isSigned = isCodeSignatureValid(at: url)
 
-        let installedURL = URL(fileURLWithPath: "/Applications/\(name).app")
+        let installedURL = applicationsDirectory.appendingPathComponent("\(name).app")
         var installedVersion: String? = nil
-        if FileManager.default.fileExists(atPath: installedURL.path),
-           let installedDict = NSDictionary(contentsOf: installedURL.appendingPathComponent("Contents/Info.plist")) {
+        if let installedDict = NSDictionary(contentsOf: installedURL.appendingPathComponent("Contents/Info.plist")),
+           installedDict["CFBundleIdentifier"] as? String == bundleID {
             installedVersion = installedDict["CFBundleShortVersionString"] as? String
                             ?? installedDict["CFBundleVersion"] as? String
         }
@@ -314,13 +325,18 @@ enum DMGService {
                 pipe.fileHandleForReading.readabilityHandler = nil
                 if proc.terminationStatus == 0 {
                     do {
+                        guard let bundleID = launchableBundle(at: temporaryDestination)?.bundleIdentifier,
+                              bundleID == source.bundleIdentifier else {
+                            throw DMGError.copyFailed("\(source.appName) is not a valid app bundle.")
+                        }
                         if let architecture {
                             try validateThinnedCopy(at: temporaryDestination, architecture: architecture,
                                                     wasSigned: source.isCodeSigned)
                         }
                         let installedURL = try finalizeAppCopy(
                             from: temporaryDestination,
-                            to: destination
+                            to: destination,
+                            expectedBundleID: bundleID
                         )
                         Task { @MainActor in onProgress(1.0) }
                         continuation.resume(returning: installedURL)
@@ -397,14 +413,12 @@ enum DMGService {
 
     nonisolated private static func directorySize(at url: URL) -> Int64 {
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else { return 0 }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: Array(keys)) else { return 0 }
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
-            if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+            if let values = try? fileURL.resourceValues(forKeys: keys),
+               values.isRegularFile == true, let size = values.fileSize {
                 total += Int64(size)
             }
         }
@@ -434,13 +448,20 @@ enum DMGService {
         return SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess
     }
 
-    nonisolated private static func finalizeAppCopy(from temporaryURL: URL, to destinationURL: URL) throws -> URL {
+    nonisolated private static func finalizeAppCopy(
+        from temporaryURL: URL, to destinationURL: URL, expectedBundleID: String
+    ) throws -> URL {
         let fm = FileManager.default
         let backupURL = destinationURL.deletingLastPathComponent().appendingPathComponent(
             ".BoxCutter-backup-\(UUID().uuidString)-\(destinationURL.lastPathComponent)"
         )
 
         if fm.fileExists(atPath: destinationURL.path) {
+            let currentInfo = destinationURL.appendingPathComponent("Contents/Info.plist")
+            guard let existingID = NSDictionary(contentsOf: currentInfo)?["CFBundleIdentifier"] as? String,
+                  existingID == expectedBundleID else {
+                throw DMGError.copyFailed("An unrelated item named \(destinationURL.lastPathComponent) is already in Applications and was left in place.")
+            }
             do {
                 try fm.moveItem(at: destinationURL, to: backupURL)
             } catch {

@@ -74,6 +74,11 @@ xcrun swiftc -parse-as-library -swift-version 5 -default-isolation MainActor Box
 /tmp/BoxCutter-UniversalStrippingPreferenceTests "$HOME/Downloads/Impactor-macos-universal.dmg"
 ```
 
+Installer/DMG regressions (synthesizes fixtures, stubs privileged transports, uses no real installs):
+```sh
+bash Tests/run-installer-regressions.sh
+```
+
 No Xcode test target, no lint config, no formatter config. Compile success is the baseline; run the standalone integration test for thinning changes.
 
 ## Conventions

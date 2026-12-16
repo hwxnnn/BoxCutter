@@ -13,13 +13,8 @@ class AppViewModel {
     var detailsLoading: Bool = false
     var installTarget: String = "/" {
         didSet {
-            let sanitized = sanitizeInstallTarget(installTarget)
-            if sanitized != installTarget {
-                installTarget = sanitized
-                return
-            }
             if settings.rememberInstallTarget {
-                settings.lastInstallTarget = sanitized
+                settings.lastInstallTarget = installTarget
             }
         }
     }
@@ -92,6 +87,7 @@ class AppViewModel {
     }
 
     func loadPackage(url: URL) {
+        prepareInstallTarget()
         showDetails = false
         state = .inspecting(url)
 
@@ -135,17 +131,13 @@ class AppViewModel {
     }
 
     func install(package info: PackageInfo) {
+        let target = installTarget
         state = .installing(info)
         outputLines = []
         progress = 0
 
         Task {
-            let resolvedTarget = sanitizeInstallTarget(installTarget)
-            if resolvedTarget != installTarget {
-                installTarget = resolvedTarget
-            }
-
-            let result = await runPrivilegedInstall(pkgURL: info.fileURL, target: resolvedTarget)
+            let result = await runPrivilegedInstall(pkgURL: info.fileURL, target: target)
 
             if result.0 {
                 disposeOfInstalledSource(pkgURL: info.fileURL)
@@ -165,6 +157,9 @@ class AppViewModel {
     /// Helper daemon when preferred and available, AppleScript prompt otherwise.
     /// I-2: installTarget is passed through so the Location picker is respected.
     private func runPrivilegedInstall(pkgURL: URL, target: String) async -> (Bool, String) {
+        let unavailable = "The install volume \(target) is no longer available. Reconnect it or select another volume."
+        guard Self.isMountedInstallTarget(target) else { return (false, unavailable) }
+
         guard settings.prefersHelper && helperManager.isHelperInstalled else {
             return await directInstaller.installPackage(atPath: pkgURL.path, target: target)
         }
@@ -180,14 +175,18 @@ class AppViewModel {
             return (false, message)
         }
 
-        var result = await xpcClient.installPackage(atPath: tmpPkg, target: target)
-        try? FileManager.default.removeItem(atPath: tmpPkg)
-
-        if !result.0 {
-            outputLines.append("[BoxCutter] Helper failed (\(result.1)), falling back to password prompt…")
-            result = await directInstaller.installPackage(atPath: pkgURL.path, target: target)
+        defer { try? FileManager.default.removeItem(atPath: tmpPkg) }
+        guard Self.isMountedInstallTarget(target) else { return (false, unavailable) }
+        switch await xpcClient.installPackage(atPath: tmpPkg, target: target) {
+        case .succeeded(let message):
+            return (true, message)
+        case .failed(let message), .outcomeUnknown(let message):
+            return (false, message)
+        case .notDispatched(let message):
+            guard Self.isMountedInstallTarget(target) else { return (false, unavailable) }
+            outputLines.append("[BoxCutter] Helper unavailable (\(message)), falling back to password prompt…")
+            return await directInstaller.installPackage(atPath: pkgURL.path, target: target)
         }
-        return result
     }
 
     /// A package dropped directly is governed by trashAfterInstall. A package that came
@@ -214,6 +213,7 @@ class AppViewModel {
     // MARK: - DMG Flow
 
     func loadDMG(url: URL) {
+        prepareInstallTarget()
         state = .dmgMounting(url)
         Task.detached { [weak self] in
             guard let self else { return }
@@ -229,7 +229,7 @@ class AppViewModel {
                 }
                 let mp = try await DMGService.mount(url: url)
                 mountPoint = mp
-                let apps = try DMGService.findApps(at: mp)
+                let apps = try DMGService.findApps(at: mp, applicationsDirectory: self.applicationsDirectory)
                 let pkgs = try DMGService.findPackages(at: mp)
                 if apps.isEmpty && pkgs.isEmpty {
                     // Nothing to install — hand the volume back to the user mounted the way
@@ -388,6 +388,7 @@ class AppViewModel {
         let selectedPkgs = info.selectedPkgs
         guard !selectedApps.isEmpty || !selectedPkgs.isEmpty else { return }
         let destinationDirectory = applicationsDirectory
+        let target = installTarget
 
         state = .dmgInstalling(info)
         dmgInstallProgress = Dictionary(
@@ -438,7 +439,6 @@ class AppViewModel {
 
             // Packages run one at a time: each is a privileged `installer` invocation,
             // and with the AppleScript fallback each one raises its own password prompt.
-            let resolvedTarget = sanitizeInstallTarget(installTarget)
             for pkg in selectedPkgs {
                 activePkgURL = pkg.pkgURL
                 progress = 0
@@ -446,7 +446,13 @@ class AppViewModel {
 
                 let clock = ContinuousClock()
                 let started = clock.now
-                let result = await runPrivilegedInstall(pkgURL: pkg.pkgURL, target: resolvedTarget)
+                let result: (Bool, String)
+                do {
+                    _ = try await PackageInspector.inspectQuick(url: pkg.pkgURL)
+                    result = await runPrivilegedInstall(pkgURL: pkg.pkgURL, target: target)
+                } catch {
+                    result = (false, error.localizedDescription)
+                }
                 let elapsed = clock.now - started
 
                 if result.0 {
@@ -606,7 +612,7 @@ class AppViewModel {
         progress = 0
         showDetails = false
         showLicense = false
-        installTarget = settings.rememberInstallTarget ? settings.lastInstallTarget : "/"
+        prepareInstallTarget()
         dmgInstallProgress = [:]
         dmgInstallErrors = []
         quarantineFixedApps = []
@@ -678,13 +684,16 @@ class AppViewModel {
         }
     }
 
-    private func sanitizeInstallTarget(_ target: String) -> String {
-        let normalized = URL(fileURLWithPath: target).standardized.path
-        guard normalized.hasPrefix("/"),
-              !normalized.contains("/../"),
-              FileManager.default.fileExists(atPath: normalized) else {
-            return "/"
-        }
-        return normalized
+    private func prepareInstallTarget() {
+        installTarget = settings.rememberInstallTarget ? settings.lastInstallTarget : "/"
+    }
+
+    private static func isMountedInstallTarget(_ target: String) -> Bool {
+        if target == "/" { return true }
+        guard target.hasPrefix("/") else { return false }
+        let path = URL(fileURLWithPath: target).standardizedFileURL.path
+        return FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil)?.contains {
+            $0.standardizedFileURL.path == path
+        } ?? false
     }
 }

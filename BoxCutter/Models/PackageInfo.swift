@@ -21,6 +21,7 @@ struct PackageInfo: Equatable, Identifiable {
     var hasPostinstallScript: Bool = false
 
     var licenseText: String = ""
+    var detailWarning: String?
 
     /// Whether the expensive detail fields (payloadFiles, scripts, license) have been loaded
     var detailsLoaded: Bool = false

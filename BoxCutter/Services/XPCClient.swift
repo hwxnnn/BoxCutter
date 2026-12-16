@@ -39,9 +39,10 @@ class XPCClient {
         conn.exportedInterface = progressInterface
         conn.exportedObject = ProgressHandler(client: self)
 
-        conn.invalidationHandler = { [weak self] in
+        conn.invalidationHandler = { [weak self, weak conn] in
             Task { @MainActor in
-                self?.connection = nil
+                guard let self, let conn, self.connection === conn else { return }
+                self.connection = nil
             }
         }
 
@@ -49,7 +50,7 @@ class XPCClient {
         self.connection = conn
     }
 
-    func installPackage(atPath path: String, target: String) async -> (Bool, String) {
+    func installPackage(atPath path: String, target: String) async -> HelperInstallResult {
         if connection == nil { connect() }
 
         onStatus?("Contacting the helper daemon…")
@@ -71,8 +72,7 @@ class XPCClient {
             // installing twice. Returning here is what keeps a dead daemon from
             // hanging the UI forever — the caller falls back to the password prompt.
             disconnect()
-            onStatus?("\(message) Falling back to the password prompt…")
-            return (false, message)
+            return .notDispatched(message)
         }
 
         let once = OnceResume()
@@ -81,13 +81,17 @@ class XPCClient {
         // and timing out here would risk a second install running over the first.
         return await withCheckedContinuation { continuation in
             guard let proxy = connection?.remoteObjectProxyWithErrorHandler({ error in
-                once.resume(continuation, returning: (false, "XPC connection error: \(error.localizedDescription)"))
+                // The helper may already be running the installer even though its reply
+                // couldn't arrive. Report the uncertainty instead of starting another install.
+                once.resume(continuation, returning: .outcomeUnknown(
+                    "Lost contact with the helper during installation. Check whether the package was installed before retrying. \(error.localizedDescription)"
+                ))
             }) as? HelperProtocol else {
-                once.resume(continuation, returning: (false, "Failed to create helper proxy."))
+                once.resume(continuation, returning: .notDispatched("Failed to create helper proxy."))
                 return
             }
             proxy.installPackage(atPath: path, target: target) { success, message in
-                once.resume(continuation, returning: (success, message))
+                once.resume(continuation, returning: success ? .succeeded(message) : .failed(message))
             }
         }
     }

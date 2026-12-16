@@ -163,6 +163,9 @@ struct PackageInfoView: View {
 
                     Picker("", selection: $installTarget) {
                         Text("/ (All Users)").tag("/")
+                        if installTarget != "/", !mountedVolumes.contains(installTarget) {
+                            Text("\(installTarget) (unavailable)").tag(installTarget)
+                        }
                         ForEach(mountedVolumes, id: \.self) { vol in
                             Text(vol).tag(vol)
                         }
@@ -170,6 +173,12 @@ struct PackageInfoView: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .padding(.horizontal, 16)
+                }
+
+                if let warning = info.detailWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .padding(.horizontal, 16)
                 }
 
                 // — Security section
