@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/BoxCutter Icon.png" width="128" height="128" alt="BoxCutter Icon">
-</p>
-
-<h1 align="center">BoxCutter</h1>
+<h1 align="center">
+  <img src="assets/boxcutter-wordmark.png" width="480" alt="BoxCutter">
+</h1>
 
 <p align="center">
 How installing apps should be on macOS<br>
